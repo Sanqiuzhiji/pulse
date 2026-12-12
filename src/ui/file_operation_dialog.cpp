@@ -3083,6 +3083,13 @@ bool FileOperationWindow::TracksRetry(uint64_t task_id) const {
            std::find(board_->retry_tasks.begin(), board_->retry_tasks.end(), task_id) != board_->retry_tasks.end();
 }
 
+std::vector<uint64_t> FileOperationWindow::TasksForDismissal(uint64_t task_id) const {
+    std::vector<uint64_t> tasks{task_id};
+    if (board_ && board_->task_id == task_id)
+        tasks.insert(tasks.end(), board_->retry_tasks.begin(), board_->retry_tasks.end());
+    return tasks;
+}
+
 size_t FileOperationWindow::VisibleFailureRows() const {
     return board_ ? (std::min)(board_->rows.size(), kFailMaxRows) : 0;
 }

@@ -1161,6 +1161,10 @@ static void LocateOperationResults(AppState& s, uint64_t task_id) {
     }
 }
 
+static bool OperationWasDismissed(const AppState& s, uint64_t task) {
+    return task != 0 && std::ranges::find(s.operationDismissedTasks, task) != s.operationDismissedTasks.end();
+}
+
 bool EnsureOperationWindow(AppState& s) {
     if (s.operationWindow) return true;
     const HWND hwnd = s.hwnd;
@@ -1235,7 +1239,8 @@ bool EnsureOperationWindow(AppState& s) {
     operation_callbacks.dismiss_task = [hwnd](uint64_t task) {
         if (AppState* state = GetAppState(hwnd)) {
             state->operationHistoryTaskId = 0;
-            state->operationDismissedTaskId = task;
+            state->operationDismissedTasks = state->operationWindow
+                ? state->operationWindow->TasksForDismissal(task) : std::vector<uint64_t>{task};
             state->operationPinnedByUser = false;
             // Closing a picked task's card: the card belongs to the presented
             // task again, which was already shown, so it does not pop up anew.
@@ -1251,7 +1256,7 @@ bool EnsureOperationWindow(AppState& s) {
         state->operationSelectedTaskId = task;
         state->operationUiTaskId = task;
         state->operationPinnedByUser = true;
-        state->operationDismissedTaskId = 0;
+        state->operationDismissedTasks.clear();
         UpdateOperationWindow(*state, false);
     };
     // The card shrinks into the status pill and grows back out of it.
@@ -1320,7 +1325,7 @@ void MoveOperationUi(AppState& from, AppState& to) {
     for (const auto task : from.operationFailureNotified) RememberOperationFailure(to, task);
     if (&from == &to || !to.hwnd) return;
     to.operationUiTaskId = from.operationUiTaskId;
-    to.operationDismissedTaskId = from.operationDismissedTaskId;
+    to.operationDismissedTasks = from.operationDismissedTasks;
     to.conflictUiToken = from.conflictUiToken;
     to.pendingFileConflict = std::move(from.pendingFileConflict);
     if (to.pendingFileConflict && !to.pendingFileConflict->Reparent(to.hwnd)) {
@@ -1353,7 +1358,7 @@ void PinAndShowOperationWindow(AppState& s) {
 
     if (!status.active && status.summary.empty() && status.last_error.empty()) return;
     if (!EnsureOperationWindow(s)) return;
-    s.operationDismissedTaskId = 0;
+    s.operationDismissedTasks.clear();
     s.operationPinnedByUser = true;
     s.operationAutoShown = true;
     s.operationWindow->Update(status);
@@ -1736,7 +1741,7 @@ void NoteOperationFinishedFailure(AppState& s, const ops::FinishedTask& finished
     const auto status = finished.final_status ? finished.final_status : s.ops.QueryTask(finished.task_id);
     if (!status || status->active || status->phase != ops::OpPhase::Failed ||
         s.ops.Status().task_id == finished.task_id || s.operationFailureNotified.contains(finished.task_id) ||
-        s.operationDismissedTaskId == finished.task_id || s.lockPromptTaskId == finished.task_id) return;
+        OperationWasDismissed(s, finished.task_id) || s.lockPromptTaskId == finished.task_id) return;
     if (status->last_error == l10n::Get(l10n::StringId::Canceled) ||
         ErrorIs(status->last_error, L"已取消", L"Canceled") ||
         (status->external && status->external_outcome == ops::ExternalOutcome::Cancelled) ||
@@ -1894,8 +1899,13 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
     if (!status.active && status.phase == ops::OpPhase::Failed && status.task_id != 0 &&
         status.task_id != s.lockPromptTaskId && AiAssistantOwnsTask(status.task_id)) {
         s.lockPromptTaskId = status.task_id;
-        s.operationDismissedTaskId = status.task_id;
+        s.operationDismissedTasks = {status.task_id};
         s.operationPinnedByUser = false;
+        HideOperationWindow(s);
+        return;
+    }
+
+    if (OperationWasDismissed(s, status.task_id) && !s.operationPinnedByUser) {
         HideOperationWindow(s);
         return;
     }
@@ -1907,16 +1917,10 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
         && !(s.operationWindow && s.operationWindow->TracksRetry(status.task_id));
     if (locked_failure && allow_conflict_dialog && status.task_id != s.lockPromptTaskId) {
         s.lockPromptTaskId = status.task_id;
-        s.operationDismissedTaskId = status.task_id;
+        s.operationDismissedTasks = {status.task_id};
         s.operationPinnedByUser = false;
         HideOperationWindow(s);
         PromptLockedItem(s, status);
-        return;
-    }
-
-    if (status.task_id != 0 && status.task_id == s.operationDismissedTaskId &&
-        !s.operationPinnedByUser) {
-        HideOperationWindow(s);
         return;
     }
 
@@ -1930,7 +1934,7 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
         // Progress starts in the status-bar pill; a task still running after
         // kOperationAutoShowDelay opens the details window once (without
         // taking focus), unless it is nearly done. Closing that window keeps
-        // it closed for this task (operationDismissedTaskId above).
+        // it closed for this task and any retries in the same card.
         // Emptying the Recycle Bin starts from a menu with no row to watch, so
         // its window opens sooner.
         constexpr auto kOperationAutoShowDelay = std::chrono::milliseconds(2000);
@@ -1974,9 +1978,9 @@ void UpdateOperationWindow(AppState& s, bool allow_conflict_dialog) {
                          || status.type == ops::OpType::BatchRename;
         if (simple) {
             HideOperationWindow(s);
-            if (status.task_id == 0 || status.task_id == s.operationDismissedTaskId)
+            if (status.task_id == 0 || OperationWasDismissed(s, status.task_id))
                 return;
-            s.operationDismissedTaskId = status.task_id;
+            s.operationDismissedTasks = {status.task_id};
             const bool folder = status.type == ops::OpType::CreateFolder;
             const bool file = status.type == ops::OpType::CreateTextFile;
             const std::wstring title = l10n::Get(folder ? l10n::StringId::CannotCreateFolder

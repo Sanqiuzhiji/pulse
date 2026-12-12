@@ -124,6 +124,7 @@ public:
     // A retry started from the failed-items list: its outcome is shown in the
     // list (no separate locked-item prompt).
     bool TracksRetry(uint64_t task_id) const;
+    std::vector<uint64_t> TasksForDismissal(uint64_t task_id) const;
 private:
     size_t VisibleFailureRows() const;
     float FailureBlockDip() const;

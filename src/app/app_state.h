@@ -727,7 +727,8 @@ struct AppState : AppCoreOwner {
     uint64_t undoHistoryNotified = 0;
     uint64_t operationHistoryTaskId = 0;
     std::unordered_set<uint64_t> hiddenOperationHistory;
-    uint64_t operationDismissedTaskId = 0;
+    // Manual dismissal covers the displayed task and any retries in its failure card.
+    std::vector<uint64_t> operationDismissedTasks;
     std::unordered_set<uint64_t> operationFailureNotified;
     uint64_t conflictUiToken = 0;
     std::shared_ptr<ui::PendingFileConflict> pendingFileConflict;

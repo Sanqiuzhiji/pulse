@@ -113,6 +113,21 @@ namespace pulse::ui {
 struct FileOperationWindowTestAccess {
     static uint64_t Task(const FileOperationWindow& window) { return window.status_.task_id; }
     static void Close(FileOperationWindow& window) { SendMessageW(window.hwnd_, WM_CLOSE, 0, 0); }
+    static void Minimize(FileOperationWindow& window) { SendMessageW(window.hwnd_, WM_SYSCOMMAND, SC_MINIMIZE, 0); }
+    static bool KeepOffscreen(FileOperationWindow& window) {
+        if (!window.hwnd_) return false;
+        window.flight_animations_override_ = false;
+        window.positioned_ = true;
+        SetWindowLongPtrW(window.hwnd_, GWL_EXSTYLE,
+            GetWindowLongPtrW(window.hwnd_, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+        return SetWindowPos(window.hwnd_, nullptr, GetSystemMetrics(SM_XVIRTUALSCREEN) - 1024, 0,
+            0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+    }
+    static uint64_t RetryFirstFailure(FileOperationWindow& window) {
+        window.RetryFailureRows({0});
+        if (!window.board_ || window.board_->retry_tasks.empty()) return 0;
+        return window.board_->retry_tasks.back();
+    }
 };
 }
 
@@ -207,6 +222,100 @@ static bool RunOperationHistoryTest() {
     std::error_code error; std::filesystem::remove_all(root, error);
     check(!error, "isolated history fixture cleaned");
     fprintf(log, "failures=%d\n", failures); fclose(log);
+    return failures == 0;
+}
+
+static bool RunDeleteRetryDismissalTest() {
+    using namespace pulse;
+    using WindowAccess = ui::FileOperationWindowTestAccess;
+    std::filesystem::create_directories(L"bench_data");
+    FILE* log = nullptr;
+    _wfopen_s(&log, L"bench_data/delete_retry_dismissal_test.log", L"w");
+    if (!log) return false;
+    int failures = 0;
+    auto check = [&](bool ok, const char* name) {
+        fprintf(log, "[%s] %s\n", ok ? "PASS" : "FAIL", name);
+        fflush(log);
+        failures += !ok;
+    };
+
+    auto state = std::make_unique<AppState>();
+    auto& s = *state;
+    s.isolatedTest = true;
+    s.appPrefs.persist = s.searchHistory.persist = s.ctxMenuPrefs.persist = s.places.persist = false;
+    s.hwnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 900, 600,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    const bool ready = s.hwnd && EnsureOperationWindow(s) && WindowAccess::KeepOffscreen(*s.operationWindow);
+    check(ready, "isolated operation card created offscreen");
+    if (!ready) {
+        if (s.hwnd) DestroyWindow(s.hwnd);
+        s.hwnd = nullptr;
+        fclose(log);
+        return false;
+    }
+    SetWindowLongPtrW(s.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&s));
+    const auto root = std::filesystem::current_path() / L"bench_data" /
+        (L"delete-retry-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    std::filesystem::create_directories(root);
+    s.ops.Start([] {});
+    const auto locked_file = root / L"locked.txt";
+    const auto unlocked_file = root / L"unlocked.txt";
+    std::ofstream(locked_file) << "locked";
+    std::ofstream(unlocked_file) << "unlocked";
+    const HANDLE held = CreateFileW(locked_file.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, 0, nullptr);
+    check(held != INVALID_HANDLE_VALUE, "delete fixture holds a file without sharing delete access");
+    if (held != INVALID_HANDLE_VALUE) {
+        const auto wait_for_result = [&](uint64_t task) -> std::optional<ops::OpStatus> {
+            const auto until = GetTickCount64() + 10000;
+            while (task && GetTickCount64() < until) {
+                if (const auto result = s.ops.FinalStatus(task)) return result;
+                Sleep(5);
+            }
+            return std::nullopt;
+        };
+        ops::OpRequest deletion;
+        deletion.type = ops::OpType::RealDelete;
+        deletion.sources = {locked_file.wstring(), unlocked_file.wstring()};
+        const auto initial_task = s.ops.Submit(std::move(deletion));
+        const auto initial = wait_for_result(initial_task);
+        check(initial && initial->failed_items == 1 && initial->completed_items == 1 &&
+            std::filesystem::exists(locked_file) && !std::filesystem::exists(unlocked_file),
+            "delete reports the locked item and removes the unlocked fixture item");
+        if (initial && initial->failures.size() == 1) {
+            PinAndShowOperationWindow(s);
+            auto& window = *s.operationWindow;
+            const auto retry = WindowAccess::RetryFirstFailure(window);
+            const auto retried = wait_for_result(retry);
+            check(retry > initial_task && retried && retried->failed_items == 1,
+                "retry starts a distinct task and reports the file still locked");
+            UpdateOperationWindow(s, false);
+            WindowAccess::Close(window);
+            UpdateOperationWindow(s, true);
+            check(!window.IsVisible(), "closing the failure card suppresses its finished retry");
+            PinAndShowOperationWindow(s);
+            check(window.IsVisible(), "the status pill can reopen the dismissed failure card");
+
+            const auto second_retry = WindowAccess::RetryFirstFailure(window);
+            WindowAccess::Minimize(window);
+            const auto retried_again = wait_for_result(second_retry);
+            UpdateOperationWindow(s, true);
+            check(second_retry > retry && retried_again && retried_again->failed_items == 1 &&
+                !window.IsVisible() && std::filesystem::exists(locked_file),
+                "minimizing during retry keeps the failed result in the status bar");
+        }
+        CloseHandle(held);
+    }
+    s.operationWindow.reset();
+    s.ops.Stop();
+    DestroyWindow(s.hwnd);
+    s.hwnd = nullptr;
+    state.reset();
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    check(!error, "isolated delete fixture cleaned");
+    fprintf(log, "failures=%d\n", failures);
+    fclose(log);
     return failures == 0;
 }
 
@@ -365,6 +474,7 @@ static bool RunArrivalResultsTest() {
 
 bool RunOperationIntentUiTest() {
     if (GetEnvironmentVariableW(L"PULSE_TEST_OPERATION_HISTORY", nullptr, 0)) return RunOperationHistoryTest();
+    if (GetEnvironmentVariableW(L"PULSE_TEST_DELETE_RETRY_DISMISSAL", nullptr, 0)) return RunDeleteRetryDismissalTest();
     if (GetEnvironmentVariableW(L"PULSE_TEST_ARRIVAL_RESULTS", nullptr, 0)) return RunArrivalResultsTest();
     if (GetEnvironmentVariableW(L"PULSE_TEST_DELETE_PREFLIGHT_UI", nullptr, 0)) return RunDeletePreparationUiTest();
     using namespace pulse;
