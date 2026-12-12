@@ -173,6 +173,28 @@ pwsh ./scripts/build_release_ci.ps1 -Channel win81 -BuildDir build-ci-win81
 
 技术栈：C++20、Win32、Direct2D、DirectComposition；文件系统、索引、预览和 Shell 工作由后台任务与独立进程承担，减少界面阻塞。
 
+## 打包个人版安装程序
+
+在仓库根目录打开 **CMD**，按顺序执行以下命令，生成 Windows 10 / 11 x64 安装包。需要 MSVC x64、CMake 3.25+、Ninja 和 Python 3。
+
+```bat
+call scripts\vcvars.bat
+cmake -S . -B build-personal -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release ^
+  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+  -DPULSE_WITH_SELFTEST=OFF -DPULSE_WITH_TEST_HOOKS=OFF ^
+  -DPULSE_UPDATE_MANIFEST_URL:STRING= -DPULSE_UPDATE_PUBLIC_KEY_HEX:STRING=
+cmake --build build-personal --target pulse_package --parallel 8
+call scripts\pack_setup.bat build-personal windows
+ren "dist\PulseSetup-1.0.62.exe" "PulseSetup-1.0.62.1-personal.exe"
+```
+
+最后一行以基于 1.0.62 的首个个人版本为例。安装包原名取自 `version.txt`，个人修订号 `1.0.62.1` 用在文件名里，程序内部沿用三段版本号。上面的配置关闭了官方程序更新源，后续可以用新打包的安装程序覆盖升级。
+
+已安装 Pulse 的电脑上，运行安装包并保留向导识别到的原安装目录，选择 **升级**。同一个 Windows 用户会继续使用 `%LOCALAPPDATA%\Pulse` 中的配置。升级前可在 **设置 → 关于与诊断 → 备份与迁移** 导出设置。如果还要备份窗口和标签页会话，可在完全退出 Pulse 后另存一份该用户数据目录。
+
+在另一台电脑上运行同一个安装包即可安装。需要沿用个人设置时，通过 **备份与迁移** 导入之前导出的文件，重启 Pulse 后生效。
+
 ## 文档与反馈
 
 [更新说明](docs/releases/1.0.59.md) · [Windows 兼容性](docs/windows-compatibility.md) · [索引存储与迁移](docs/index-migration.md) · [AI 与 MCP](docs/ai-pack.md) · [原生扩展文档](docs/extensions-index.md) · [问题反馈](https://github.com/jimmgreen/pulse/issues)
